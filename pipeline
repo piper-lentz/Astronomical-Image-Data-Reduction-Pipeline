@@ -1,0 +1,1102 @@
+# The standard fare:
+import numpy as np
+import matplotlib.pyplot as plt
+import pandas as pd
+from astropy.io import fits
+import astropy.stats as stat
+from astropy.visualization import ZScaleInterval
+
+from photutils.aperture import aperture_photometry, ApertureStats, CircularAperture, CircularAnnulus
+from photutils.detection import DAOStarFinder
+import glob as glob
+from astropy.io import fits
+import os
+from scipy.ndimage import shift
+import scipy as scipy
+import os.path
+
+from astropy.stats import mad_std
+from astropy.stats import sigma_clip
+from photutils.utils import calc_total_error
+import astropy.stats as stat
+from scipy.ndimage import shift
+
+from photutils.aperture import aperture_photometry, ApertureStats, CircularAperture, CircularAnnulus
+from photutils.detection import DAOStarFinder
+
+from IPython.display import Image
+import scipy
+
+
+def filesorter(filename, foldername, fitskeyword_to_check, keyword):
+    '''
+    Purpose: Generic function that takes in a folder name, location, type of file, and the header keyword we want to match
+            Makes a new folder if the folder we want doesnt exist (yet)
+            Make sure the file is in our desired format
+            If it is, put the file in the folder
+    Inputs: filename (string): The name of the file that we are working with
+            foldername (string): The name of the folder we want to put said file in
+            fitskeyword_to_check (string): what kind of data is the keyword we want to sort by
+            keyword (string): The keyword that we want to sort by
+    Outputs:
+            None, but a new folder might be created
+    '''
+    # Checks whether the file we want to talk about actually exists
+    # or has already been moved
+    # Otherwise, print that file does not exist and stops running
+    if os.path.exists(filename):
+        pass
+    else:
+        print(filename + " does not exist or has already been moved.")
+        return
+
+    #store the header of the filename we are interesting in as header
+    #and the part that we are interested in
+    header = fits.getheader(filename)
+    fits_type = header[keyword]
+
+    # Checks whether the folder we are interested in exists
+    #if yes, continue,
+    #if no creates a new folder called that foldername
+    if os.path.exists(foldername):
+        pass
+    else:
+        print("Making new directory: " + foldername)
+        os.mkdir(foldername)
+
+    # Checks if the keyword type is the same as what we want in the folder
+    #if it does, moves it to the folder
+    #if not, stop running
+    if fits_type == fitskeyword_to_check:
+        destination = foldername + '/'
+        print("Moving " + filename + " to: ./" + destination + os.path.basename(filename))
+        os.rename(filename, destination + os.path.basename(filename))
+    return
+def mediancombine(filelist):
+    '''
+    When given a list of files, stacks them all, finds the median of each pixel and stores it in a new array
+    Inputs: filelist (list) a list of the files for which to stack and take the medians. must be all .fits files or else it wont' work
+    Outputs: med_frame (array): a new array full of the median pixel value at each pixel for the whole stack
+    '''
+    # How many files did you pass the function, store it as n
+    n = len(filelist)
+
+    # Store the data from the first file.
+    first_frame_data = fits.getdata(filelist[0])
+
+    # Store how big each image is as imsize_y/x
+    imsize_y, imsize_x = first_frame_data.shape
+
+    # Create a new array of zero's of the same size as the images
+    fits_stack = np.zeros((imsize_y, imsize_x , n))
+
+    # For each image, store the data in a new subarray
+    for ii in range(0, n):
+        im = fits.getdata(filelist[ii])
+        fits_stack[:,:,ii] = im
+
+    # Find the median of each pixel, store that as a new array
+    med_frame = np.median(fits_stack, axis = 2)
+
+    return med_frame
+def bias_gen(biasfiles, master_bias_name):
+  '''
+  A function to generate a master bias from a list of bias files.
+  inputs:
+    biasfiles (list): a list of paths containing the bias frames
+    master_bias_name (str): the name that you want the master bias to be saved as
+  outputs:
+    masterbias (array): an array of the master bias
+    also writes the masterbias to a fits file saved with the master_bias_name
+  '''
+  n=len(biasfiles)
+  bias_data=fits.getdata(biasfiles[0])
+  imsize_y, imsize_x = bias_data.shape
+  biasarray = np.zeros((imsize_y, imsize_x , n))
+  for ii in range(0, n):
+      im = fits.getdata(biasfiles[ii])
+      biasarray[:,:,ii] = im
+  med_bias = np.median(biasarray, axis = 2)
+  biasheader = fits.getheader(biasfiles[0])
+  fits.writeto(master_bias_name, med_bias, biasheader, overwrite=True)
+  return biasarray
+def dark_gen(darkfiles, master_bias, master_dark_name):
+  '''
+  A function to generate a master dark from a list of dark files.
+  inputs:
+    darkfiles (list): a list of paths containing the dark frames
+    master_bias (str): the path name for the master bias
+    master_dark_name (str): the name that you want the master dark to be saved as
+  outputs:
+    masterdark (array): an array of the master dark
+    also writes the masterdark to a fits file saved with the master_dark_name
+  '''
+  #Get the length of files
+  n=len(darkfiles)
+  dark_data=fits.getdata(darkfiles[0])
+  imsize_y, imsize_x = dark_data.shape
+  darkarray = np.zeros((imsize_y, imsize_x , n))
+  print('Bias Subtracting the Darks')
+  #iterate through the list
+  for ii in range(0, n):
+
+      #subtract the bias from each dark
+      bias_subtract(darkfiles[ii],master_bias)
+
+      im = fits.getdata(os.path.dirname(darkfiles[ii])+'/b_' +  os.path.basename(darkfiles[ii]))
+      #Store the exposure time of each dark
+      exp_time=fits.getheader(darkfiles[ii])['EXPTIME']
+      #divide by exposure time of the dark
+      norm_dark=im/exp_time
+      #store the normalized dark into a big array
+      darkarray[:,:,ii] = norm_dark
+
+
+    #GET THE MEDIAN OF THE DARKS
+  med_dark = np.median(darkarray, axis = 2)
+  darkheader = fits.getheader(darkfiles[0])
+  #Write that baby to a file
+  fits.writeto(master_dark_name, med_dark, darkheader, overwrite=True)
+  return darkarray
+def norm_combine_flats(filelist,master_dark_path,master_bias_path,master_flat_name):
+    '''
+    given a list of files, normalizes and stacks our images and returns that stack
+    input:
+      filelist(list): A list of strings that are the pathnames to the .fits files we want to stack
+      master_dark_path (str): the path name to the master dark
+      master_bias_path (str): the path name to the master bias
+      master_flat_name (str): the name that you want the master flat to be saved as
+    output:
+      None, but saves master flat as a fits file with the given name
+    '''
+    # how many files did you give the function
+    n = len(filelist)
+
+    # get the data from the first .fits file of the list
+    first_frame_data = fits.getdata(filelist[0])
+
+    # whats the shape of these files
+    imsize_y, imsize_x = first_frame_data.shape
+
+    # a new array of arrays all zeros, same size as these images
+    fits_stack = np.zeros((imsize_y, imsize_x , n))
+    # for each file, store its (normalized) data in the stack
+    for ii in range(0, n):
+
+        #subtract master bias first
+        bias_subtract(filelist[ii],master_bias_path)
+
+        #normalize by exopsoure time of flat
+        im = fits.getdata(os.path.dirname(filelist[ii])+'/b_' +  os.path.basename(filelist[ii]))
+        exp_time=fits.getheader(filelist[ii])['EXPTIME']
+        norm_im=im/exp_time
+
+        #subtract the normalized master dark
+        dark_subtract(os.path.dirname(filelist[ii])+'/b_' +  os.path.basename(filelist[ii]),master_dark_path)
+
+        im = fits.getdata(os.path.dirname(filelist[ii])+'/db_' +  os.path.basename(filelist[ii]))
+        norm_im =  im/np.median(im)# finish new line here to normalize flats
+        fits_stack[:,:,ii] = norm_im
+
+    # Save a new master flat as the name given with the data being the median of each pixel
+    fits.writeto(master_flat_name, np.median(fits_stack, axis = 2), fits.getheader(filelist[0]), overwrite=True)
+    return
+  # Write your bias subtraction function here:
+def bias_subtract(filename, path_to_bias):  
+    '''
+    When given a list of files, and the bias to subtract, subtracts the bias and creates a new file name
+    inputs: filename (string) a path to a .fits file that we want to subtract a bias frome
+            paht_to_bias (string) a path to a frame that we want to subtract from the other file given
+    outputs: Nothing but a new file is created where the data from the path_to_bias is subtracted from the filename give
+    '''
+    # Store the data from the master bias data.
+    master_bias = fits.getdata(path_to_bias)
+
+    # Store how big each image is as imsize_y/x
+    imsize_y, imsize_x = master_bias.shape
+
+    # For each image, store the data in a new subarray
+    # Create a new array of zero's of the same size as the images
+    new_file = np.zeros((imsize_y, imsize_x))
+    #get the header of the original (unreduced file)
+    header=fits.getheader(filename)
+
+    #get the data from the image
+    unreduced = fits.getdata(filename)
+    #subtract the bias
+    new_file = unreduced -  master_bias
+    fits.writeto(os.path.dirname(filename)+'/b_' +  os.path.basename(filename),new_file,header, overwrite=True) 
+    #print(os.path.dirname(filename)+'/b_' +  os.path.basename(filename)+' HAS BEEN SAVED') 
+    return
+  # Write your dark subtraction function here:
+def dark_subtract(filename, path_to_dark):
+    '''
+    Subtract the dark master bias from our filename
+    input: filename (string): The file that we want to subtract dark from
+            path_to_dark (string): the path to the master_dark bias
+    outputs: none, but a new file will be created
+    '''
+
+    # Your code goes here.
+    # Store the data from the master dark bias.
+    dark_bias = fits.getdata(path_to_dark)
+
+    # Store how big each image is as imsize_y/x
+    imsize_y, imsize_x = dark_bias.shape
+
+    # For each image, store the data in a new subarray
+    # Create a new array of zero's of the same size as the images
+    new_file = np.zeros((imsize_y, imsize_x))
+    #get the header of the original (unreduced file)
+    header=fits.getheader(filename)
+
+    #get the data from the image
+    unreduced = fits.getdata(filename)
+
+    #get exposure time of the image to be subtracted from
+    exp_time=header['EXPTIME']
+    #subtract the bias
+
+    #multiply by exposure time of the science image
+    new_file = unreduced - exp_time * dark_bias
+    fits.writeto(os.path.dirname(filename)+'/d' + os.path.basename(filename),new_file, header, overwrite=True)# finish this code too to save the FITS. Make sure it has the correct header!
+    return
+def flat_fielding(filename, path_to_flat):
+    '''
+    This function will divide the given filename by the flat file also given and write it as a new fits
+    input: filename (str): The file name of the image you want to be flat fielded
+            path_to_flat(str): the file name path of the flat field we will be dividing by
+    output: none, but a new file will be created
+    '''
+#store some data and useful info
+    science_data = fits.getdata(filename)
+    flat_data=fits.getdata(path_to_flat)
+    imsize_y, imsize_x = science_data.shape
+#Create a new image of 0's the same size
+    new_file=np.zeros((imsize_y, imsize_x))
+    header=fits.getheader(filename)
+#divide stuff
+    new_file=science_data/flat_data
+    fits.writeto(os.path.dirname(filename)+'/f'+os.path.basename(filename),new_file,header,overwrite=True)
+    return
+def sci_reduction(im_path,master_bias_path,master_dark_path,flats_folder,reduced_name='fdb_'):
+  '''
+  Takes in an image, and completely reduces it
+  inputs:
+    im_path (str): the path to an image to be subtracted
+    master_bias_path (str): the path to the master bias
+    master_dark_path (str): the path to the master dark
+    flats_folder (str): path to the folder containing all the flats
+    reduced_name (str): path to save the reduced image
+  outputs:
+    None, but saves the fully reduced image as a fits file with the name fdb_...
+  '''
+  bias_subtract(im_path,master_bias_path)
+  dark_subtract(os.path.dirname(im_path)+'/b_' +  os.path.basename(im_path),master_dark_path)
+  header=fits.getheader(im_path)
+  filter=header['FILTER']
+  dic={'V':'Visual','R':'Red','B':'Blue'}
+  col=dic[filter[0]]
+  master_flat= flats_folder+'/Master_'+col+'_flat.fit'
+  flat_fielding(os.path.dirname(im_path)+'/db_' +  os.path.basename(im_path),master_flat)
+  return
+def cross_image(im1, im2, **kwargs):
+    """
+    Calculates the x- and y-shifts of two images using cross-correlation.
+    Inputs:
+    im1 (array): The first image
+    im2 (array): The second image
+    kwargs (optional): Gives a custom size to trim the images before cross-correlation.
+
+    Outputs:
+    xshift (float): The x-shift between the images.
+    yshift (float): The y-shift between the images.
+    """
+
+    # The type cast into 'float' is to avoid overflows:
+    im1_gray = im1.astype('float')
+    im2_gray = im2.astype('float')
+
+    # Enable a trimming capability using keyword argument option.
+    if 'boxsize' in kwargs:
+        im1_gray = im1_gray[0:kwargs['boxsize'],0:kwargs['boxsize']]
+        im2_gray = im2_gray[0:kwargs['boxsize'],0:kwargs['boxsize']]
+
+    # Subtract the averages of im1_gray and im2_gray from their respective arrays -- cross-correlation
+    # works better that way.
+    # Complete the following two lines:
+    im1_gray -= np.mean(im1_gray)
+    im2_gray -= np.mean(im2_gray)
+
+    # Calculate the correlation image using fast Fourier transform (FFT)
+    # Note the flipping of one of the images (the [::-1]) - this is how the convolution is done.
+    corr_image = scipy.signal.fftconvolve(im1_gray, im2_gray[::-1,::-1], mode='same')
+
+    # To determine the location of the peak value in the cross-correlated image, complete the line below,
+    # using np.argmax on the correlation image:
+    peak_corr_index = np.argmax(corr_image)
+
+    # Find the peak signal position in the cross-correlation -- this gives the shift between the images.
+    corr_tuple = np.unravel_index(peak_corr_index, corr_image.shape)
+
+    # Calculate shifts (not cast to integer, but could be).
+    xshift = corr_tuple[0] - corr_image.shape[0]/2.
+    yshift = corr_tuple[1] - corr_image.shape[1]/2.
+
+    return xshift,yshift
+def shiftnstack(imlist,x_fshifts,y_shifts,pad,vals=np.nan,stacking=True):
+    '''
+    When given a list of images, and shifts for each in the x-y direction, and a padding. the function shifts and stacks them
+    Inputs:
+        imlist (list): a list of images to be stacked
+        x_shifts (list): A list of floats containing the requisite shifts for an image in the x dirction
+        y_shifts (list): a list of floats, containing the requisite shift for an image in the y-direction
+        pad (int): How much padding should be added to each image, padding will be with Nan
+        vals (float): Optional argument specifying what to make the padded values. Default is NaN
+        stacking (bool): Optional argument specifying whether you would like to save the stacked image
+    outputs:
+        None, but
+         a stacked median of those images ARE saved as fits
+            And if you want to uncomment some code, you can save every shifted image as well
+    '''
+    #Check to make sure the legnth of the file chain is teh same as the shifts. IE, each image has a shift
+    length=len(imlist)
+    if not len(x_shifts)==length or not len(y_shifts)==length:
+        print('Yo, you have more shifts than images (or vice versa)')
+        return
+        #new array of zeros,
+    shape=np.shape(fits.getdata(imlist[0]))
+    stack=np.zeros([shape[0]+2*pad,shape[1]+2*pad,length])
+    #iterate through. get teh data, pad the image, clear the artifacts, shift it, and write new file
+    for i,im in enumerate(imlist):
+        imdata=fits.getdata(im)
+        head=fits.getheader(im)
+        newim=np.pad(imdata,pad,'constant',constant_values=vals)
+        newim[np.isinf(newim)] = 0.0
+        newim[np.isnan(newim)] = 0.0
+        shimage=shift(newim,[x_shifts[i],y_shifts[i]])
+        stack[:,:,i]=shimage
+        if stacking == False:
+          name=os.path.dirname(im)+'/sh_median_shifted.fit'
+          fits.writeto(name,shimage,fits.getheader(imlist[0]),overwrite=True)
+          print('Saved the mutually aligned image: ',name)
+
+      #Can uncomment this code to save every shifted image.
+      #commented for the sake of your computer
+        #name=im[:im.find('/')+1]+'sh_'+im[im.find('/')+1:]
+        #fits.writeto(name,shimage,head,overwrite=True)
+    #nanmedian: stack the medians of each image
+    med_stack=np.nanmedian(stack,axis=2)
+    if stacking == True:
+      name=os.path.dirname(imlist[0])+'/median_shifted.fit'
+      fits.writeto(name,med_stack,fits.getheader(imlist[0]),overwrite=True)
+      print('Saved the mutually aligned and stacked image: ',name)
+    return
+def get_centroid_shift(img, ref_img, star_cen, bg_cen, ref_star,star_width=40, bg_width=25, check_stamps=False):
+    '''
+    Computes centroid coordinates for a star in an image and the same star in a reference image,
+    and then returns the difference between the two centroid coordinates (the shift needed to align
+    the input image with the reference image). Can use different parts of each image if needed
+
+    Inputs:
+    img (array): Image to register
+    ref_img (array): Reference image
+    star_cen (tuple): approximate coordinates of the star in the reference image
+    bg_cen (tuple): approximate coordinates of a background sample in the reference image (to compute BG statistics)
+    ref_star (tuple): give the coords of the same star in the reference image but in the input. 2159, 2234
+    star_width (optional, int): width (px) of the star substamp. Default 25.
+    bg_width (optional, int): width (px) of the background substamp. Default 25.
+    check_stamps (optional, bool): if True, plots the star and background substamps. Default False.
+
+    Outputs:
+    shift (tuple): shift needed to align the input image with the reference image (yshift, xshift)
+    '''
+    # Initialize list of centroids
+    centroids = []
+
+    # Get x and y coords of the star and bg centers
+    star_x, star_y = star_cen
+    bg_x, bg_y = bg_cen
+    p=0
+    # Obtain centroids for each image
+    for im in [img, ref_img]:
+        if p ==1:
+            star_x,star_y=ref_star
+        p+=1
+        # Get substamps of star and bg
+        star_sub = im[star_y-star_width:star_y+star_width, star_x-star_width:star_x+star_width]
+        bg_sub = im[bg_y-bg_width:bg_y+bg_width, bg_x-bg_width:bg_x+bg_width]
+
+        # Get the median and stdev of the background
+        bg_med = np.median(bg_sub)
+        bg_std = np.std(bg_sub)
+
+        # Subtract the median background from the star substamp
+        star_sub = star_sub - bg_med
+
+        # Calculate the 3-sigma threshold for the star signal
+        star_thresh = 3*bg_std
+
+        # If check_stamps is true, plot the substamps
+        if check_stamps:
+            fig, ax = plt.subplots(1, 2, figsize=(10, 5))
+            ax[0].imshow(star_sub, cmap='gray',origin='lower')
+            ax[0].set_title('Star Substamp:'+str(star_x)+str(star_y))
+            ax[1].imshow(bg_sub, cmap='gray',origin='lower')
+            ax[1].set_title('Background Substamp')
+
+        # Loop through star substamp to obtain weighted sums for x and y (numerators) as well as the total sum (denominator)
+        star_x_sum = 0
+        star_y_sum = 0
+        star_sum = 0
+        for i in range(2*star_width):
+            for j in range(2*star_width):
+                if star_sub[j,i] > star_thresh: #check if the pixel value is a star signal
+                    star_x_sum += i * star_sub[j,i]
+                    star_y_sum += j * star_sub[j,i]
+                    star_sum += star_sub[j,i]
+
+        # Compute x and y coords of centroid
+        centroid_x = star_x_sum / star_sum +star_x
+        centroid_y = star_y_sum / star_sum +star_y
+        
+        # Record centroid
+        centroids.append((centroid_x, centroid_y))
+    # Finally, calculate the shift by subtracting desired image centroid from reference centroid
+    shift = (centroids[1][1] - centroids[0][1], centroids[1][0] - centroids[0][0]) #(y,x)
+    return shift
+def bg_error_estimate(fitsfile):
+    """
+    Estimate the errors of the background of an image.
+    Inputs: 
+        fitsfile (str)  the pathname to a .fits file that you want to estimate the error
+    Outputs:
+        error_image (float): the estimated total error of the image
+        Writes two new fits files containing the background only data, and one that contains the total error
+    """
+    fitsdata = fits.getdata(fitsfile)
+    hdr = fits.getheader(fitsfile)
+    
+    # What is happening in the next step? Read the docstring for sigma_clip.
+    # Answer:Go through and reject all data points that have a value less than 3 x the std
+    filtered_data = sigma_clip(fitsdata, sigma=3.,copy=False)
+    
+    # Summarize the following steps. Answer:
+    #Make all the numbers we got rid of to be nans
+    #sqrt all of them to get the error of each pixel
+    #fill all rejected points with with the median error from our data
+    bkg_values_nan = filtered_data.filled(fill_value=np.nan)
+    bkg_error = np.sqrt(bkg_values_nan)
+    bkg_error[np.isnan(bkg_error)] = np.nanmedian(bkg_error)
+    
+    print("Writing the background-only error image: ", fitsfile.split('.')[0]+"_bgerror.fit")
+    fits.writeto(fitsfile.split('.')[0]+"_bgerror.fit", bkg_error, hdr, overwrite=True)
+    
+    effective_gain = 1.4 # electrons per ADU
+    
+    error_image = calc_total_error(fitsdata, bkg_error, effective_gain)  
+    
+    print("Writing the total error image: ", fitsfile.split('.')[0]+"_error.fit")
+    fits.writeto(fitsfile.split('.')[0]+"_error.fit", error_image, hdr, overwrite=True)
+    
+    return error_image
+def starExtractor(fitsfile, nsigma_value, fwhm_value):
+    """
+
+    Input:
+        fitsfile (str) inputted fits file path
+        nsigma_value (int) How much SNR should we be filtering 
+        fwhm_value (float) the value of a typical fwhm star
+    output:
+        xpos(list of floats): the x-location of each source in the image
+        ypox (list of floats) the y-location of each source in the image
+    This is an incomplete function! Asterisks denote a step where you need to complete the code.
+    Also, replace this with your docstring, including how to use the function.
+    """
+    
+    # First, check if the region file exists yet, so it doesn't get overwritten
+    regionfile = fitsfile.split(".")[0] + ".reg"
+     
+    if os.path.exists(regionfile) == True:
+        print(regionfile, "already exists in this directory. Rename or remove the .reg file and run again.")
+        return
+    
+    # Get the data from the inputted fits file
+    image = fits.getdata(fitsfile)
+    
+    # *** Measure the median absolute standard deviation of the image: ***
+    bkg_sigma = mad_std(image)
+
+    # *** Define the parameters for DAOStarFinder ***
+    daofind =  DAOStarFinder(fwhm=fwhm_value, threshold=nsigma_value*bkg_sigma)
+    
+    # Apply DAOStarFinder to the image
+    sources = daofind(image)
+    nstars = len(sources)
+    print("Number of stars found in ",fitsfile,":", nstars)
+    
+    # Define arrays of x-position and y-position
+    xpos = np.array(sources['xcentroid'])
+    ypos = np.array(sources['ycentroid'])
+    
+    # Write the positions to a .reg file based on the input file name
+    if os.path.exists(regionfile) == False:
+        f = open(regionfile, 'w') 
+        for i in range(0,len(xpos)):
+            f.write('circle '+str(xpos[i])+' '+str(ypos[i])+' '+str(fwhm_value)+'\n')
+        f.close()
+        print("Wrote ", regionfile)
+        return xpos, ypos # Return the x and y positions of each star as variables
+def zpcalc(magzp, magzp_err, filtername, dataframe):
+    """
+    This function calculates the final calibrated magnitudes and uncertainties for stars in a dataframe, and adds these
+    values to a new column. 
+    
+    Inputs:
+    magzp (float): zeropoint value
+    magzp_err (float): zeropoint uncertainty
+    filtername (string): the name of the filter - the first letter capitalized
+    dataframe (df): the table with stars and their photometry information
+
+    Outputs:
+    Does not firectly return anything, but the dataframe will now have 2 more columns, one for magnitude calibrated 
+    and one for the uncertainty.
+    """
+    # m1 = -2.5 log(flux1) + Z equation ----- first term is just Vinst
+    #dataframe[filtername+"mag"] = -2.5*(np.log10(dataframe[filtername+"flux_1sec"])) + magzp
+    dataframe[filtername+"mag"] = dataframe[filtername+"inst"] + magzp
+    dataframe[filtername+"mag_err"] = ((dataframe[filtername+"inst_err"])**2 + (magzp_err)**2)**(1/2)
+
+    return
+def measurePhotometry(fitsfile, star_xpos, star_ypos, aperture_radius, sky_inner, sky_outer, error_array):
+    """
+    Measure the photometry of a given image
+    Inputs:
+        fitsfile (str) the string of the path to an image
+        star_xpos (list) a list of the xpositions of sources in the image
+        star_ypos (list) a list of the ypositions of sources in the image
+        aperture_radius (float) the radius of the aperature for calculating photometry of a star
+        sky_inner (float) the radius of the inner edge of teh annulus we will be using to calculate background eror
+        sky_out (float) the radius of the outer edge of teh annulus we will be using to calculate background eror 
+        error_array (array) an array containing the errors of each pixel, to be used in photometry
+    outputs:
+        Table containing x-position, y-position, sum of counts in the annulus, error of those counts
+    """
+    # *** Read in the data from the fits file:
+    image = fits.getdata(fitsfile)
+    
+    star_pos = np.vstack([star_xpos, star_ypos]).T
+    
+    starapertures = CircularAperture(star_pos,r = aperture_radius)
+    skyannuli = CircularAnnulus(star_pos, r_in = sky_inner, r_out = sky_outer)
+    phot_apers = [starapertures, skyannuli]
+    
+    # What is new about the way we're calling aperture_photometry?
+    # We've got errors now!!!
+    #This creates a table that includes location of stars 
+    #and the sum of pixels within the aperture
+    phot_table = aperture_photometry(image, phot_apers, error=error_array)
+        
+    # Calculate mean background in annulus and subtract from aperture flux
+    bkg_mean = phot_table['aperture_sum_1'] / skyannuli.area
+    bkg_starap_sum = bkg_mean * starapertures.area
+    final_sum = phot_table['aperture_sum_0']-bkg_starap_sum
+    phot_table['bg_subtracted_star_counts'] = final_sum
+    
+    # Make a new column thats the error of of the background, normalized by aperture size
+    bkg_mean_err = phot_table['aperture_sum_err_1'] / skyannuli.area
+    bkg_sum_err = bkg_mean_err * starapertures.area
+    
+    # Estimate the sqrt standard deviation for the ccd equation
+    #but its a new colum in the table
+    phot_table['bg_sub_star_cts_err'] = np.sqrt((phot_table['aperture_sum_err_0']**2)+(bkg_sum_err**2)) 
+    
+    return phot_table
+def analysis(datafolder):
+  '''
+  To calculate photometry for an image. 
+  If the images have names outputted from the reduction
+  Calculates the magnitudes of each star in it
+  Inputs:
+    Datafolder (str): to the folder where all the data is
+  outputs:
+    fluxtable (dataframe): The target flux table
+  '''
+
+  #First, shift all the median stacked images to be the same
+    #gather outputs from the reduction pipeline
+  std_red=fits.getdata(datafolder+'/standard/Red/median_shifted.fit')
+  std_blu=fits.getdata(datafolder+'/standard/Blue/median_shifted.fit')
+  std_vis=fits.getdata(datafolder+'/standard/Visual/median_shifted.fit')
+
+  targ_red=fits.getdata(datafolder+'/target/Red/median_shifted.fit')
+  targ_blu=fits.getdata(datafolder+'/target/Blue/median_shifted.fit')
+  targ_vis=fits.getdata(datafolder+'/target/Visual/median_shifted.fit')
+  # #Blue looks to be the best, so we'll be shifting to that one
+  # #Using the centroid function from our pipeline to get the shifts
+  std_RtoBy, std_RtoBx=get_centroid_shift(std_red,std_blu,(2166,2236),(1881,2078),(2009, 2267))#,check_stamps=True)
+  std_VtoBy, std_VtoBx=get_centroid_shift(std_vis,std_blu,(2135,2227),(1881,2078),(2009, 2267))#,check_stamps=True)
+  targ_RtoBy, targ_RtoBx=get_centroid_shift(targ_red,targ_blu,(2726,2070),(3422,2654),(2792,2060))#,check_stamps=True)
+  targ_VtoBy, targ_VtoBx=get_centroid_shift(targ_vis,targ_blu,(2768,2062),(3422,2654),(2792,2060))#,check_stamps=True)
+  std_imlist=[datafolder+'/standard/Blue/median_shifted.fit'
+              ,datafolder+'/standard/Red/median_shifted.fit'
+              ,datafolder+'/standard/Visual/median_shifted.fit']
+  std_xshifts=[0,std_RtoBx,std_VtoBx]
+  std_yshifts=[0,std_RtoBy,std_VtoBy]
+  targ_imlist=[datafolder+'/target/Blue/median_shifted.fit'
+              ,datafolder+'/target/Red/median_shifted.fit'
+              ,datafolder+'/target/Visual/median_shifted.fit']
+  targ_xshifts=[0,targ_RtoBx,targ_VtoBx]
+  targ_yshifts=[0,targ_RtoBy,targ_VtoBy]
+  #Shift the images, but dont stack them
+  shiftnstack(std_imlist,std_yshifts,std_xshifts,50,stacking=False)
+  shiftnstack(targ_imlist,targ_yshifts,targ_xshifts,50,stacking=False)
+  #
+  std_B_bgerror = bg_error_estimate(datafolder+'/standard/Blue/sh_median_shifted.fit')
+  std_B_xpos, std_B_ypos = starExtractor(datafolder+'/standard/Blue/sh_median_shifted.fit', nsigma_value=8, fwhm_value=16)
+  std_B_phottable = measurePhotometry(datafolder+'/standard/Blue/sh_median_shifted.fit', star_xpos=std_B_xpos, star_ypos=std_B_ypos, 
+                                    aperture_radius=12, sky_inner=16, sky_outer=24, error_array=std_B_bgerror)
+  
+  std_R_bgerror = bg_error_estimate(datafolder+'/standard/Red/sh_median_shifted.fit')
+  np.median(std_R_bgerror)    
+  std_V_bgerror = bg_error_estimate(datafolder+'/standard/Visual/sh_median_shifted.fit')
+  np.median(std_V_bgerror)
+  #
+  std_R_phottable = measurePhotometry(datafolder+'/standard/Red/sh_median_shifted.fit', star_xpos=std_B_xpos, star_ypos=std_B_ypos, 
+                                      aperture_radius=12, sky_inner=16, sky_outer=24, error_array=std_R_bgerror)
+  std_V_phottable = measurePhotometry(datafolder+'/standard/Visual/sh_median_shifted.fit', star_xpos=std_B_xpos, star_ypos=std_B_ypos, 
+                                      aperture_radius=12, sky_inner=16, sky_outer=24, error_array=std_V_bgerror)
+  #put it all in one dataframe
+  columns = ['id','xcenter', 'ycenter','Vflux','Vfluxerr','Rflux','Rfluxerr','Bflux','Bfluxerr']
+  std_fluxtable = pd.DataFrame(
+      {'id'      : std_V_phottable['id'],
+      'xcenter' : std_V_phottable['xcenter'],
+      'ycenter' : std_V_phottable['ycenter'],
+      'Vflux'   : std_V_phottable['bg_subtracted_star_counts'],
+      'Vfluxerr': std_V_phottable['bg_sub_star_cts_err'], 
+      'Rflux'   : std_R_phottable['bg_subtracted_star_counts'],
+      'Rfluxerr': std_R_phottable['bg_sub_star_cts_err'],
+      'Bflux'   : std_B_phottable['bg_subtracted_star_counts'],
+      'Bfluxerr': std_B_phottable['bg_sub_star_cts_err']}, columns=columns)
+  
+  #Star Positions, use the V filter becauset thats my favorite
+  NGC129_V_xpos, NGC129_V_ypos = starExtractor(datafolder+'/target/Visual/sh_median_shifted.fit', nsigma_value=8, fwhm_value=16)
+  #Extract Star photometry for each filter,
+  NGC129_V_bgerror =bg_error_estimate(datafolder+'/target/Visual/sh_median_shifted.fit')
+  NGC129_V_phottable = measurePhotometry(datafolder+'/target/Visual/sh_median_shifted.fit', star_xpos=NGC129_V_xpos, star_ypos=NGC129_V_ypos, 
+                                      aperture_radius=12, sky_inner=16, sky_outer=24, error_array=NGC129_V_bgerror) 
+  NGC129_R_bgerror =bg_error_estimate(datafolder+'/target/Red/sh_median_shifted.fit')
+  NGC129_R_phottable =measurePhotometry(datafolder+'/target/Red/sh_median_shifted.fit', star_xpos=NGC129_V_xpos, star_ypos=NGC129_V_ypos, 
+                                      aperture_radius=12, sky_inner=16, sky_outer=24, error_array=NGC129_R_bgerror) 
+  NGC129_B_bgerror =bg_error_estimate(datafolder+'/target/Blue/sh_median_shifted.fit')
+  NGC129_B_phottable =measurePhotometry(datafolder+'/target/Blue/sh_median_shifted.fit', star_xpos=NGC129_V_xpos, star_ypos=NGC129_V_ypos, 
+                                      aperture_radius=12, sky_inner=16, sky_outer=24, error_array=NGC129_B_bgerror) 
+  
+  NGC129_fluxtable =  pd.DataFrame(
+    {'id'      : NGC129_V_phottable['id'],
+     'xcenter' : NGC129_V_phottable['xcenter'],
+     'ycenter' : NGC129_V_phottable['ycenter'],
+     'Vflux'   : NGC129_V_phottable['bg_subtracted_star_counts'],
+     'Vfluxerr': NGC129_V_phottable['bg_sub_star_cts_err'], 
+     'Rflux'   : NGC129_R_phottable['bg_subtracted_star_counts'],
+     'Rfluxerr': NGC129_R_phottable['bg_sub_star_cts_err'],
+     'Bflux'   : NGC129_B_phottable['bg_subtracted_star_counts'],
+     'Bfluxerr': NGC129_B_phottable['bg_sub_star_cts_err']}, columns=columns)
+  
+  #Get Flux per second
+  std_V_head=fits.getheader(datafolder+'/standard/Visual/sh_median_shifted.fit')
+  std_R_head=fits.getheader(datafolder+'/standard/Red/sh_median_shifted.fit')
+  std_B_head=fits.getheader(datafolder+'/standard/Blue/sh_median_shifted.fit')
+  std_fluxtable['Vflux_1sec']=std_fluxtable['Vflux']/std_V_head['EXPTIME']
+  std_fluxtable['Rflux_1sec']=std_fluxtable['Rflux']/std_R_head['EXPTIME']
+  std_fluxtable['Vflux_1sec_err']=std_fluxtable['Vfluxerr']/std_V_head['EXPTIME']
+  std_fluxtable['Rflux_1sec_err']=std_fluxtable['Rfluxerr']/std_R_head['EXPTIME']
+  std_fluxtable['Bflux_1sec']=std_fluxtable['Bflux']/std_B_head['EXPTIME']
+  std_fluxtable['Bflux_1sec_err']=std_fluxtable['Bfluxerr']/std_B_head['EXPTIME']
+
+
+  #Get Flux per second
+  NGC129_V_head=fits.getheader(datafolder+'/target/Visual/sh_median_shifted.fit')
+  NGC129_R_head=fits.getheader(datafolder+'/target/Red/sh_median_shifted.fit')
+  NGC129_B_head=fits.getheader(datafolder+'/target/Blue/sh_median_shifted.fit')
+  NGC129_fluxtable['Vflux_1sec']=NGC129_fluxtable['Vflux']/NGC129_V_head['EXPTIME']
+  NGC129_fluxtable['Rflux_1sec']=NGC129_fluxtable['Rflux']/NGC129_R_head['EXPTIME']
+  NGC129_fluxtable['Vflux_1sec_err']=NGC129_fluxtable['Vfluxerr']/NGC129_V_head['EXPTIME']
+  NGC129_fluxtable['Rflux_1sec_err']=NGC129_fluxtable['Rfluxerr']/NGC129_R_head['EXPTIME']
+  NGC129_fluxtable['Bflux_1sec']=NGC129_fluxtable['Bflux']/NGC129_B_head['EXPTIME']
+  NGC129_fluxtable['Bflux_1sec_err']=NGC129_fluxtable['Bfluxerr']/NGC129_B_head['EXPTIME']
+  
+  #Caclulate Instrument Magnitudes
+  std_fluxtable['Vinst']=-2.5*np.log10(std_fluxtable['Vflux_1sec'])
+  std_fluxtable['Rinst']=-2.5*np.log10(std_fluxtable['Rflux_1sec'])
+  std_fluxtable['Binst']=-2.5*np.log10(std_fluxtable['Bflux_1sec'])
+
+  NGC129_fluxtable['Vinst']=-2.5*np.log10(NGC129_fluxtable['Vflux_1sec'])
+  NGC129_fluxtable['Rinst']=-2.5*np.log10(NGC129_fluxtable['Rflux_1sec'])
+  NGC129_fluxtable['Binst']=-2.5*np.log10(NGC129_fluxtable['Bflux_1sec'])
+  
+  #Propogate Errors!
+  NGC129_fluxtable['Vinst_err']=np.abs(-2.5)*.434 *NGC129_fluxtable['Vflux_1sec_err']/NGC129_fluxtable['Vflux_1sec']
+  NGC129_fluxtable['Rinst_err']=np.abs(-2.5)*.434 *NGC129_fluxtable['Rflux_1sec_err']/NGC129_fluxtable['Rflux_1sec']
+  NGC129_fluxtable['Binst_err']=np.abs(-2.5)*.434 *NGC129_fluxtable['Bflux_1sec_err']/NGC129_fluxtable['Bflux_1sec']
+  
+  std_fluxtable['Vinst_err']=np.abs(-2.5)*.434 *std_fluxtable['Vflux_1sec_err']/std_fluxtable['Vflux_1sec']
+  std_fluxtable['Rinst_err']=np.abs(-2.5)*.434 *std_fluxtable['Rflux_1sec_err']/std_fluxtable['Rflux_1sec']
+  std_fluxtable['Binst_err']=np.abs(-2.5)*.434 *std_fluxtable['Bflux_1sec_err']/std_fluxtable['Bflux_1sec']
+  
+  GD410 = std_fluxtable[178:179].copy()
+
+    # Zeropoint calculations with info from simbad
+  magzp_V = 12.83 - (GD410.loc[178,"Vinst"])
+
+  magzp_V_error = (0.02**2 + ((GD410.loc[178,"Vinst_err"])**2))**(1/2)
+
+  magzp_R = 12.404 - (GD410.loc[178,"Rinst"])
+
+  magzp_R_error = (0.0025**2 + ((GD410.loc[178,"Rinst_err"])**2))**(1/2)
+
+  magzp_B = 13.57 - (GD410.loc[178,"Binst"])
+
+  magzp_B_error = (0.02**2 + ((GD410.loc[178,"Binst_err"])**2))**(1/2)
+
+  #Calculate them fluxes
+  zpcalc(magzp_V, magzp_V_error, "V", NGC129_fluxtable)
+  zpcalc(magzp_R, magzp_R_error, "R", NGC129_fluxtable)
+  zpcalc(magzp_B, magzp_B_error, "B", NGC129_fluxtable)#Calculate them fluxes
+  zpcalc(magzp_V, magzp_V_error, "V", NGC129_fluxtable)
+  zpcalc(magzp_R, magzp_R_error, "R", NGC129_fluxtable)
+  zpcalc(magzp_B, magzp_B_error, "B", NGC129_fluxtable)
+
+
+  # Add V-R column and V-R error column
+  NGC129_fluxtable["V-R"] = NGC129_fluxtable["Vmag"] - NGC129_fluxtable["Rmag"]
+  NGC129_fluxtable["V-R_err"] = ((NGC129_fluxtable["Vmag_err"])**2 + (NGC129_fluxtable["Rmag_err"])**2)**(1/2)
+
+  # Add B-V and B-V error column
+  NGC129_fluxtable["B-V"] = NGC129_fluxtable["Bmag"] - NGC129_fluxtable["Vmag"]
+  NGC129_fluxtable["B-V_err"] = ((NGC129_fluxtable["Bmag_err"])**2 + (NGC129_fluxtable["Vmag_err"])**2)**(1/2)
+  return NGC129_fluxtable
+def plotting(datafolder,fluxtable,isopath):
+  '''
+  Make all the plots and things used in the Paper/Presentation
+  input: 
+    datafolder (str): Path to the datafolder
+   fluxtable (dataframe): Dataframe outputted from the analysis pipeline
+   isopath (str): Path to folder containing all the isochrone data
+  output: none
+  '''
+  #Filter the dataframe
+  NGC129_fluxtable_new = fluxtable.copy()
+  NGC129_fluxtable_filtered1 = NGC129_fluxtable_new[NGC129_fluxtable_new['V-R_err'] <= 0.5]
+  NGC129_fluxtable_filtered = NGC129_fluxtable_filtered1[NGC129_fluxtable_filtered1['B-V_err'] <= 0.5]
+
+  #CMD's
+  #plot them CMD's, Thank you Piper
+  fig, axes = plt.subplots(1, 2, figsize=(12, 6), sharey=True)
+
+  # first cmd
+  axes[0].errorbar(NGC129_fluxtable_filtered["V-R"], NGC129_fluxtable_filtered["Vmag"],
+                  xerr=NGC129_fluxtable_filtered["V-R_err"], yerr=NGC129_fluxtable_filtered["Vmag_err"],
+                  marker='o', linestyle='None', color="tomato", markersize=5)
+  axes[0].set_title("CMD (V vs V-R) of NGC129")
+  axes[0].set_xlabel("V-R")
+  axes[0].set_ylabel("V magnitude")
+  axes[0].set_ylim([17, 4])
+  axes[0].set_xlim([-1.1, 2.2])
+
+  # second cmd
+  axes[1].errorbar(NGC129_fluxtable_filtered["B-V"], NGC129_fluxtable_filtered["Vmag"],
+                  xerr=NGC129_fluxtable_filtered["B-V_err"], yerr=NGC129_fluxtable_filtered["Vmag_err"],
+                  marker='o', linestyle='None', markersize=5, color="deepskyblue")
+  axes[1].set_title("CMD (V vs B-V) of NGC129")
+  axes[1].set_xlabel("B-V")
+  axes[1].set_ylabel("V magnitude")
+  axes[1].set_ylim([16, 4])
+  axes[1].set_xlim([1, 5])
+
+  plt.tight_layout()
+  plt.show()
+
+  #isochrone time bbyyy
+  isofiles = glob.glob(isopath+'isochrones*.txt')
+  isochrones = []
+  paths = []
+  isopath='/Users/piperlentz/Downloads/Amherst Classes/Astro337/labs/lab10/'
+  isofiles = glob.glob(isopath+'isochrones*.txt')
+  isochrones = []
+  paths =[]
+  for file in isofiles:
+    isochrone = pd.read_csv(file, delim_whitespace=True, skiprows=10)
+    isochrones.append(isochrone)
+  for path in isofiles:
+      age = path.split('_')[-1].replace('.txt', '')
+      paths.append(age)
+
+  fig, axes = plt.subplots(1, 2, figsize=(12, 6), sharey=True)
+  plt.suptitle("Isochrones with NGC129 CMD data")
+
+  # Plot 1: B-V vs V
+  axes[0].scatter(NGC129_fluxtable_new['B-V'], NGC129_fluxtable_new['Vmag'], color='black', label="NGC129 data", s=1)
+
+  colors = ['cornflowerblue', 'lawngreen', 'red', 'orange', 'cyan', 'magenta']
+  for iso, path, color in zip(isochrones, paths, colors * (len(isochrones) // len(colors) + 1)):
+      iso['B-V'] = iso['B'] - iso['V'] +2.6
+      iso['V-R'] = iso['V'] - iso['R'] +.1
+      iso['V']=iso['V']+11.5
+      axes[0].plot(iso['B-V'], iso['V'], label=path, color=color, lw=2)#, s=1)
+  b=[]
+  for iso, path in zip(isochrones, paths):
+      chi_sq = np.sum(((NGC129_fluxtable_new["B-V"]-iso['B-V'])/(NGC129_fluxtable_new["Vmag_err"]))**2)
+      print(f'Chi Squared for {path}: {chi_sq},')
+      b.append(chi_sq)
+  print('\n Best fitting isochrone for B-V is:',paths[np.argmin(b)])
+  print('\n')
+
+  axes[0].set_xlabel('B-V')
+  axes[0].set_ylabel('V')
+  axes[0].set_ylim([17, 4])
+  axes[0].set_xlim([1, 5])
+  axes[0].set_title('B-V')
+  axes[0].legend(loc=2, frameon=False)
+
+  # Plot 2: V-R vs V
+  axes[1].scatter(NGC129_fluxtable_new['V-R'], NGC129_fluxtable_new['Vmag'], color='black', label="NGC129 data", s=1)
+
+  for iso, path, color in zip(isochrones, paths, colors * (len(isochrones) // len(colors) + 1)):
+
+      axes[1].plot(iso['V-R'], iso['V'], label=path, color=color, lw=2)#, s=1)
+  axes[1].set_xlabel('V-R')
+  axes[1].set_ylabel('V')
+  axes[1].set_ylim([17, 4])
+  axes[1].set_xlim([-2, 3])
+  axes[1].set_title('V-R')
+  axes[1].legend(loc=2, frameon=False)
+  r=[]
+  for iso, path in zip(isochrones, paths):
+      chi_sq = np.sum(((NGC129_fluxtable_new["V-R"]-iso['V-R'])/(NGC129_fluxtable_new["Vmag_err"]))**2)
+      print(f'Chi Squared for {path}: {chi_sq},')
+      r.append(chi_sq)
+  print('Best fitting isochrone for V-R is:',paths[np.argmin(r)])
+  # Adjust the layout to avoid overlap
+  plt.tight_layout()
+
+  # Show the figure
+  plt.show()
+  return
+def images(datafolder):
+  interval = ZScaleInterval()
+
+  ### MAKE CALIBRATION FRAMES
+  master_bias = fits.getdata(datafolder+'/calibration/biasframes/master_bias.fit')
+  master_dark = fits.getdata(datafolder+'/calibration/darks/master_dark.fit')
+  master_flat = fits.getdata(datafolder+'/calibration/flats/Visual/Master_Visual_flat.fit')
+
+  vmin, vmax = interval.get_limits(master_bias)
+  vmin1, vmax1 = interval.get_limits(master_dark)
+  vmin2, vmax2 = interval.get_limits(master_flat)
+
+  fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+  plt.suptitle("Calibration Frames",fontsize=20)
+
+  # Display the Master Bias image
+  im_bias = axes[0].imshow(master_bias, vmin=vmin, vmax=vmax, cmap="gray",origin='lower')
+  axes[0].set_title("Master Bias")
+  axes[0].set_xlabel("Pixel")
+  axes[0].set_ylabel("Pixel")
+
+  # Display the Master Dark image
+  im_dark = axes[1].imshow(master_dark, vmin=vmin1, vmax=vmax1, cmap="gray",origin='lower')
+  axes[1].set_title("Master Dark")
+  axes[1].set_xlabel("Pixel")
+  axes[1].set_ylabel("Pixel")
+
+  # Display the Master Flat image
+  im_flat = axes[2].imshow(master_flat, vmin=vmin2, vmax=vmax2, cmap="gray",origin='lower')
+  axes[2].set_title("Master Flat")
+  axes[2].set_xlabel("Pixel")
+  axes[2].set_ylabel("Pixel")
+
+  # Add colorbars for each subplot
+  fig.colorbar(im_bias, ax=axes[0], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_dark, ax=axes[1], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_flat, ax=axes[2], orientation='vertical', fraction=0.04, pad=0.04)
+
+  # Adjust layout and show the figure
+  plt.tight_layout()
+  plt.show()
+
+    ### APPLY CALIBRATION FRAMES TO A RAW IMAGE
+  raw = fits.getdata(datafolder+'/target/Visual/PBH.NGC_129.00000050.fit')
+  bsub = fits.getdata(datafolder+"/target/Visual/b_PBH.NGC_129.00000050.fit")
+  dbsub = fits.getdata(datafolder+"/target/Visual/db_PBH.NGC_129.00000050.fit")
+  fbdsub = fits.getdata(datafolder+"/target/Visual/fdb_PBH.NGC_129.00000050.fit")
+
+  vmin, vmax = interval.get_limits(raw)
+  vmin1, vmax1 = interval.get_limits(bsub)
+  vmin2, vmax2 = interval.get_limits(dbsub)
+  vmin3, vmax3 = interval.get_limits(fbdsub)
+
+  fig, axes = plt.subplots(1, 4, figsize=(20, 5))
+  plt.suptitle("Applying Calibration Frames",fontsize=15)
+
+  # Display the Raw image
+  im_bias = axes[0].imshow(raw, vmin=vmin, vmax=vmax, cmap="gray",origin='lower')
+  axes[0].set_title("Raw Image")
+  axes[0].set_xlabel("Pixel")
+  axes[0].set_ylabel("Pixel")
+
+  # Display the Bsub image
+  im_dark = axes[1].imshow(bsub, vmin=vmin1, vmax=vmax1, cmap="gray",origin='lower')
+  axes[1].set_title("Bias Subtracted Image")
+  axes[1].set_xlabel("Pixel")
+  axes[1].set_ylabel("Pixel")
+
+  # Display the Dbsub image
+  im_flat = axes[2].imshow(dbsub, vmin=vmin2, vmax=vmax2, cmap="gray",origin='lower')
+  axes[2].set_title("Dark Bias Subtracted Image")
+  axes[2].set_xlabel("Pixel")
+  axes[2].set_ylabel("Pixel")
+
+  # Display the Fdbsub image
+  im_flat = axes[3].imshow(fbdsub, vmin=vmin3, vmax=vmax3, cmap="gray",origin='lower')
+  axes[3].set_title("Flat Fielded, Dark and Bias Subtracted Image")
+  axes[3].set_xlabel("Pixel")
+  axes[3].set_ylabel("Pixel")
+
+  # Add colorbars for each subplot
+  fig.colorbar(im_bias, ax=axes[0], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_dark, ax=axes[1], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_flat, ax=axes[2], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_flat, ax=axes[3], orientation='vertical', fraction=0.04, pad=0.04)
+
+  # Adjust layout and show the figure
+  plt.tight_layout()
+  plt.show()
+
+
+    ### MAKE FINAL IMAGES
+
+  imageV = fits.getdata(datafolder+'/target/Visual/sh_median_shifted.fit')
+  imageR = fits.getdata(datafolder+'/target/Red/sh_median_shifted.fit')
+  imageB = fits.getdata(datafolder+'/target/Blue/sh_median_shifted.fit')
+
+  vmin, vmax = interval.get_limits(imageV)
+  vmin1, vmax1 = interval.get_limits(imageR)
+  vmin2, vmax2 = interval.get_limits(imageB)
+
+  fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+  plt.suptitle("Final Images",fontsize=20)
+
+  # Display the V image
+  im_bias = axes[0].imshow(imageV, vmin=vmin, vmax=vmax, cmap="gray",origin='lower')
+  axes[0].set_title("Final V band")
+  axes[0].set_xlabel("Pixel")
+  axes[0].set_ylabel("Pixel")
+
+  # Display the R image
+  im_dark = axes[1].imshow(imageR, vmin=vmin1, vmax=vmax1, cmap="gray",origin='lower')
+  axes[1].set_title("Final R band")
+  axes[1].set_xlabel("Pixel")
+  axes[1].set_ylabel("Pixel")
+
+  # Display the B image
+  im_flat = axes[2].imshow(imageB, vmin=vmin2, vmax=vmax2, cmap="gray",origin='lower')
+  axes[2].set_title("Final B image")
+  axes[2].set_xlabel("Pixel")
+  axes[2].set_ylabel("Pixel")
+
+  # Add colorbars for each subplot
+  fig.colorbar(im_bias, ax=axes[0], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_dark, ax=axes[1], orientation='vertical', fraction=0.04, pad=0.04)
+  fig.colorbar(im_flat, ax=axes[2], orientation='vertical', fraction=0.04, pad=0.04)
+
+  # Adjust layout and show the figure
+  plt.tight_layout()
+  plt.show()
+
+
+  return
+def reduction(folder, name):
+  '''
+  A function that does the full reduction for all images in the folder
+  creates all master flat, bias etc etc
+  '''
+  darkfiles=glob.glob(folder+'/calibration/darks/*.fit')
+  biasfiles=glob.glob(folder+'/calibration/biasframes/*.fit')
+
+  #create master bias frame
+  master_bias=bias_gen(biasfiles,folder+'/calibration/biasframes/master_bias.fit')
+  print('Master Bias Frame has been created')
+
+  #Create master dark
+  master_dark=dark_gen(darkfiles,folder+'/calibration/biasframes/master_bias.fit',folder+'/calibration/darks/master_dark.fit')
+  print('Master Dark Frame has been Created')
+
+  for i in ['Visual','Red','Blue']:
+    files=glob.glob(folder+'/calibration/flats/'+i+'/*.fit')
+    norm_combine_flats(files,folder+'/calibration/darks/master_dark.fit',folder+'/calibration/biasframes/master_bias.fit',folder+'/calibration/flats/'+i+'/Master_'+i+'_flat.fit')
+    print('Master Flat in the '+i+' Filter has been created and saved')
+    print('Now reducing Standard Star Images')
+
+    #now that we have a master flat, lets reduce all the science images
+    #taken in that filter
+    std_images = glob.glob(folder+'/standard/'+i+'/*.fit')
+    for im in std_images:
+      sci_reduction(im,folder+'/calibration/biasframes/master_bias.fit',folder+'/calibration/darks/master_dark.fit',folder+'/calibration/flats/'+i)
+    
+    print('Standard images in the '+i+' Filter have been reduced')
+    print('Now reducing Science Images')
+    #repeat for all science images of that filter
+    targ_images = glob.glob(folder+'/target/'+i+'/*.fit')
+    for im in targ_images:
+      sci_reduction(im,folder+'/calibration/biasframes/master_bias.fit',folder+'/calibration/darks/master_dark.fit',folder+'/calibration/flats/'+i)
+
+    print('Target images in the '+i+' Filter have been reduced')
+
+    print('Now Calculating image shifts using Cross Correlation for the Standard Star Images')
+    print('We will be assuming that the first image has the best SNR')
+    #For each filter, align all images to one with the best snr
+    #WE ARE GOING TO USE CROSS CORRELATION AND ASSUME THAT THE FIRST
+    #HAS THE BEST DATA
+    std_images = glob.glob(folder+'/standard/'+i+'/fdb_'+'*.fit')
+    std_images.sort()
+    im1 = fits.getdata(std_images[0])
+
+    xshifts = {}
+    yshifts = {}
+    for index,file in enumerate(std_images):
+        im,hdr = fits.getdata(file,header=True)
+        xshifts[index], yshifts[index] = cross_image(im1, im, boxsize=1000)
+        print("Shift for image", os.path.basename(file), "is", xshifts[index], yshifts[index])
+    shiftnstack(std_images,list(xshifts.values()),list(yshifts.values()),15)
+      
+    print('Standard images in the '+i+' Filter have been stacked and shifted')
+    print('\n Now Calculating image shifts using Cross Correlation for the Target Star Images')
+    print('We will be assuming that the first image has the best SNR')
+#Now rinse and repeat for the images of the target
+    targ_images = glob.glob(folder+'/target/'+i+'/fdb_'+'*.fit')
+    targ_images.sort()
+      
+    im1=fits.getdata(targ_images[0])
+    xshifts = {}
+    yshifts = {}
+    for index,file in enumerate(targ_images):
+        im,hdr = fits.getdata(file,header=True)
+        xshifts[index], yshifts[index] = cross_image(im1, im, boxsize=1000)
+        print("Shift for image", os.path.basename(file), "is", xshifts[index], yshifts[index])
+    shiftnstack(targ_images,list(xshifts.values()),list(yshifts.values()),15)
+
+    print('Target images in the '+i+' Filter have been stacked and shifted')
+  print('\n Congratulations on your newly reduced science data! Happy Astronomy-ing')
+if __name__ == "__main__":
+    datafolder = '/Users/piperlentz/Downloads/Amherst Classes/Astro337/PBH_102124_F24'
+    #locaiton of your isochrone folder
+    isopath='/Users/piperlentz/Downloads/Amherst Classes/Astro337/labs/lab10/'
+    objname = input("Object name: ")
+    reduction(datafolder, objname)
+    #one huge cavet, this all depends on the standard star being in the same index. 
+    #If you use different images, or less images or whathave you, it will not calculate fluxes.
+    fluxtable = analysis(datafolder)
+    plotting(datafolder,fluxtable,isopath)
+    images(datafolder)
+
